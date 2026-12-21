@@ -1,3 +1,246 @@
+
+'use strict';
+
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const app = express();
+const server = http.createServer(app);
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+
+const PORT = Number(process.env.PORT) || 3000;
+const CAPACITY = Math.max(1, Math.min(50, Number(process.env.SERVER_CAPACITY) || 10));
+const SERVER_ID = 'wolf-city';
+const MAX_MONEY = 1000000000;
+const MAX_PROFILE_BYTES = 500000;
+const MAX_BILLBOARD_BYTES = 5 * 1024 * 1024;
+const MAX_HOUSE_LOTS = 6;
+
+const YALDA_CODE = 'یلدا مبارک';
+const YALDA_REWARD = 2000;
+
+// رمز محرمانه باید در Environment پنل Render تنظیم شود.
+const OPERATOR_SECRET = String(process.env.OPERATOR_SECRET || '');
+
+const players = new Map();
+const accountSockets = new Map();
+const accountQueues = new Map();
+
+const localProfiles = {};
+const PROFILE_FILE = path.join(__dirname, 'profiles.json');
+const WORLD_FILE = path.join(__dirname, 'world-state.json');
+
+let localWorld = {
+  houses: {},
+  giftRedemptions: {},
+  billboard: null
+};
+
+let pool = null;
+
+// اتصال PostgreSQL
+if (process.env.DATABASE_URL) {
+  const { Pool } = require('pg');
+
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
+  });
+}
+
+// بازیابی اطلاعات قبلی فایل محلی
+try {
+  const oldProfiles = JSON.parse(
+    fs.readFileSync(PROFILE_FILE, 'utf8')
+  );
+
+  if (
+    oldProfiles &&
+    typeof oldProfiles === 'object' &&
+    !Array.isArray(oldProfiles)
+  ) {
+    Object.assign(localProfiles, oldProfiles);
+  }
+} catch (_) {}
+
+// بازیابی اطلاعات دنیای بازی
+try {
+  const savedWorld = JSON.parse(
+    fs.readFileSync(WORLD_FILE, 'utf8')
+  );
+
+  if (savedWorld && typeof savedWorld === 'object') {
+    localWorld = {
+      houses: savedWorld.houses || {},
+      giftRedemptions: savedWorld.giftRedemptions || {},
+      billboard:
+        typeof savedWorld.billboard === 'string'
+          ? savedWorld.billboard
+          : null
+    };
+  }
+} catch (_) {}
+
+if (!pool) {
+  console.warn(
+    'WARNING: DATABASE_URL is missing. ' +
+    'JSON fallback is not durable on Render without a persistent disk.'
+  );
+}
+
+if (!OPERATOR_SECRET) {
+  console.warn(
+    'WARNING: OPERATOR_SECRET is not set. ' +
+    'Server-side operator authentication is disabled.'
+  );
+}
+
+// تنظیمات Socket.IO
+const io = new Server(server, {
+  cors: { origin: '*' },
+  pingInterval: 25000,
+  pingTimeout: 20000,
+  maxHttpBufferSize: 8 * 1024 * 1024
+});
+
+const HOUSE_TYPES = Object.freeze({
+  cottage: 1500,
+  modern: 2600,
+  villa: 4200,
+  luxury: 6500
+});
+
+const HOUSE_FURNITURE = Object.freeze({
+  sofa: 250,
+  bed: 300,
+  table: 180,
+  tv: 450,
+  plant: 100,
+  rug: 220
+});
+
+const ALLOWED_JOBS = new Set([
+  'chef',
+  'dealer',
+  'grocer'
+]);
+
+// ابزارهای کمکی
+function isObject(value) {
+  return !!value &&
+    typeof value === 'object' &&
+    !Array.isArray(value);
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function cleanAccountId(id) {
+  return typeof id === 'string' &&
+    /^WOLF-[0-9A-F]{10}$/.test(id)
+      ? id
+      : null;
+}
+
+function cleanName(name) {
+  return String(name || 'Player')
+    .replace(/[<>]/g, '')
+    .trim()
+    .slice(0, 18) || 'Player';
+}
+
+function cleanJob(job) {
+  return ALLOWED_JOBS.has(job) ? job : null;
+}
+
+function toMoney(value) {
+  const n = Number(value);
+
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return null;
+  }
+
+  return Math.min(n, MAX_MONEY);
+}
+
+function clamp(value, min, max) {
+  const n = Number(value);
+
+  return Math.max(
+    min,
+    Math.min(max, Number.isFinite(n) ? n : 0)
+  );
+}
+
+function cleanSave(value) {
+  if (!isObject(value)) return {};
+
+  const raw = JSON.stringify(value);
+
+  if (Buffer.byteLength(raw, 'utf8') > MAX_PROFILE_BYTES) {
+    throw new Error('save_too_large');
+  }
+
+  return JSON.parse(raw);
+}
+
+function normalizeGiftCode(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function writeJsonAtomic(file, data) {
+  const temp = file + '.tmp';
+
+  fs.writeFileSync(
+    temp,
+    JSON.stringify(data),
+    'utf8'
+  );
+
+  fs.renameSync(temp, file);
+}
+
+// جلوگیری از تداخل ذخیره‌های هم‌زمان یک حساب
+function withAccountQueue(accountId, task) {
+  const previous =
+    accountQueues.get(accountId) || Promise.resolve();
+
+  const current = previous.then(task, task);
+  const settled = current.catch(() => {});
+
+  accountQueues.set(accountId, settled);
+
+  settled.finally(() => {
+    if (accountQueues.get(accountId) === settled) {
+      accountQueues.delete(accountId);
+    }
+  });
+
+  return current;
+}
+
+// صف ذخیره‌سازی فایل محلی
+let localQueue = Promise.resolve();
+
+function withLocalQueue(task) {
+  const current = localQueue.then(task, task);
+  localQueue = current.catch(() => {});
+  return current;
+}
+
 function initialProfile(
   accountId,
   name,
