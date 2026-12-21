@@ -1,451 +1,359 @@
+function initialProfile(
+  accountId,
+  name,
+  suppliedSave,
+  suppliedBalance
+) {
+  const data = cleanSave(suppliedSave || {});
+  const profile = isObject(data.profile)
+    ? data.profile
+    : {};
 
-'use strict';
+  data.version = 6;
 
-const express = require('express');
-const http = require('http');
-const { Server } = require('socket.io');
-const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
+  data.profile = {
+    ...profile,
+    accountId,
+    playerName: cleanName(name)
+  };
 
-const app = express();
-const server = http.createServer(app);
-app.use(cors());
-app.use(express.json({ limit: '1mb' }));
+  const savedBalance = toMoney(data.money);
 
-const PORT = process.env.PORT || 3000;
-const CAPACITY = 10;
-const SERVER_ID = 'wolf-city';
-const DATA_DIR = process.env.WOLF_DATA_DIR || __dirname;
-const PROFILE_FILE = path.join(DATA_DIR, 'profiles.json');
-const WORLD_FILE = path.join(DATA_DIR, 'world-state.json');
+  data.money =
+    savedBalance === null
+      ? (toMoney(suppliedBalance) ?? 1000)
+      : savedBalance;
 
-const players = new Map();
-const localProfiles = Object.create(null);
-
-const housePrices = {
-  cottage: 1500,
-  modern: 2600,
-  villa: 4200,
-  luxury: 6500
-};
-
-const furniturePrices = {
-  sofa: 250,
-  bed: 300,
-  table: 180,
-  tv: 450,
-  plant: 100,
-  rug: 220
-};
-
-let pool = null;
-let databaseReady = false;
-let worldState = { houses: createDefaultHouses() };
-let writeQueue = Promise.resolve();
-
-function createDefaultHouses() {
-  return Array.from({ length: 6 }, (_, lotId) => ({
-    lotId,
-    ownerAccountId: null,
-    ownerName: null,
-    houseType: null,
-    houseData: { furniture: [] }
-  }));
+  return data;
 }
 
-function readJson(file, fallback) {
-  try {
-    if (!fs.existsSync(file)) return fallback;
-
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-
-    return parsed &&
-      typeof parsed === 'object' &&
-      !Array.isArray(parsed)
-      ? parsed
-      : fallback;
-
-  } catch (error) {
-    console.warn(`Could not read ${path.basename(file)}:`, error.message);
-    return fallback;
-  }
-}
-
-function writeJson(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-
-  const tempFile = `${file}.tmp`;
-
-  fs.writeFileSync(tempFile, JSON.stringify(value), 'utf8');
-  fs.renameSync(tempFile, file);
-}
-
-function saveLocalProfiles() {
-  writeJson(PROFILE_FILE, localProfiles);
-}
-
-function saveLocalWorld() {
-  writeJson(WORLD_FILE, worldState);
-}
-
-function enqueueWrite(task) {
-  const result = writeQueue.then(task);
-
-  writeQueue = result.catch(error => {
-    console.error('Queued save failed:', error);
-  });
-
-  return result;
-}
-
-const cleanAccountId = id =>
-  typeof id === 'string' &&
-  /^WOLF-[0-9A-F]{10}$/.test(id)
-    ? id
-    : null;
-
-const cleanName = name =>
-  String(name || 'Player')
-    .replace(/[<>]/g, '')
-    .trim()
-    .slice(0, 18) || 'Player';
-
-const clamp = (value, min, max) =>
-  Math.max(min, Math.min(max, Number(value) || 0));
-
-const allowedJobs = ['chef', 'dealer', 'grocer'];
-
-const cleanJob = job =>
-  allowedJobs.includes(job) ? job : null;
-
-const cleanSave = value => {
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    Array.isArray(value)
-  ) return {};
-
-  const raw = JSON.stringify(value);
-
-  if (raw.length > 700000) {
-    throw new Error('save_too_large');
+function normalizeHouse(lotId, row) {
+  if (!row) {
+    return {
+      lotId,
+      ownerAccountId: null,
+      ownerName: null,
+      houseType: null,
+      houseData: { furniture: [] }
+    };
   }
 
-  return JSON.parse(raw);
-};
+  const data = isObject(row.houseData)
+    ? row.houseData
+    : isObject(row.house_data)
+      ? row.house_data
+      : {};
 
-function cleanHouseLots(input) {
-  const source = Array.isArray(input) ? input : [];
+  return {
+    lotId: Number(row.lotId ?? row.lot_id ?? lotId),
 
-  return Array.from({ length: 6 }, (_, lotId) => {
-    const raw = source.find(
-      item => Number(item?.lotId) === lotId
-    ) || {};
+    ownerAccountId:
+      row.ownerAccountId ??
+      row.owner_account_id ??
+      null,
 
-    const furniture =
-      Array.isArray(raw.houseData?.furniture)
+    ownerName:
+      row.ownerName ??
+      row.owner_name ??
+      null,
+
+    houseType:
+      row.houseType ??
+      row.house_type ??
+      null,
+
+    houseData: {
+      furniture: Array.isArray(data.furniture)
         ? [
             ...new Set(
-              raw.houseData.furniture.filter(id =>
+              data.furniture.filter(item =>
                 Object.prototype.hasOwnProperty.call(
-                  furniturePrices,
-                  id
+                  HOUSE_FURNITURE,
+                  item
                 )
               )
             )
           ]
-        : [];
+        : []
+    }
+  };
+}
 
-    return {
-      lotId,
-      ownerAccountId: cleanAccountId(raw.ownerAccountId),
-      ownerName: raw.ownerAccountId
-        ? cleanName(raw.ownerName)
-        : null,
-      houseType: Object.prototype.hasOwnProperty.call(
-        housePrices,
-        raw.houseType
+function broadcastWalletPlayers() {
+  io.emit(
+    'walletPlayers',
+    Array.from(players.values())
+      .filter(p => p.accountId)
+      .map(p => ({
+        accountId: p.accountId,
+        name: p.name
+      }))
+  );
+}
+
+function emitHouseResult(socket, payload) {
+  socket.emit('houseActionResult', payload);
+}
+
+// ساخت جدول‌ها بدون حذف اطلاعات قبلی
+async function initializeDatabase() {
+  if (!pool) return;
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS player_profiles (
+      account_id TEXT PRIMARY KEY,
+      save_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  await pool.query(`
+    ALTER TABLE player_profiles
+    ADD COLUMN IF NOT EXISTS updated_at
+    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS city_houses (
+      lot_id INTEGER PRIMARY KEY,
+      owner_account_id TEXT NOT NULL,
+      owner_name TEXT NOT NULL,
+      house_type TEXT NOT NULL,
+      house_data JSONB NOT NULL
+        DEFAULT '{"furniture":[]}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  await pool.query(`
+    ALTER TABLE city_houses
+    ADD COLUMN IF NOT EXISTS updated_at
+    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS gift_redemptions (
+      account_id TEXT NOT NULL,
+      code TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (account_id, code)
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS city_settings (
+      setting_key TEXT PRIMARY KEY,
+      setting_value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  console.log(
+    'PostgreSQL tables are ready. Existing player data is preserved.'
+  );
+}
+
+async function getHouseLots() {
+  if (pool) {
+    const result = await pool.query(
+      `SELECT lot_id, owner_account_id, owner_name,
+              house_type, house_data
+       FROM city_houses
+       WHERE lot_id >= 0 AND lot_id < $1
+       ORDER BY lot_id`,
+      [MAX_HOUSE_LOTS]
+    );
+
+    const rows = new Map(
+      result.rows.map(row => [
+        Number(row.lot_id),
+        row
+      ])
+    );
+
+    return Array.from(
+      { length: MAX_HOUSE_LOTS },
+      (_, id) => normalizeHouse(id, rows.get(id))
+    );
+  }
+
+  return Array.from(
+    { length: MAX_HOUSE_LOTS },
+    (_, id) =>
+      normalizeHouse(
+        id,
+        localWorld.houses[String(id)] || null
       )
-        ? raw.houseType
-        : null,
-      houseData: { furniture }
-    };
-  });
+  );
 }
 
-async function getProfile(accountId) {
-  if (databaseReady && pool) {
-    try {
-      const result = await pool.query(
-        'SELECT save_data FROM player_profiles WHERE account_id = $1',
-        [accountId]
-      );
-
-      if (result.rows[0]?.save_data) {
-        localProfiles[accountId] = result.rows[0].save_data;
-
-        try {
-          saveLocalProfiles();
-        } catch (error) {
-          console.warn(
-            'Local profile backup failed:',
-            error.message
-          );
-        }
-
-        return result.rows[0].save_data;
-      }
-
-    } catch (error) {
-      databaseReady = false;
-
-      console.error(
-        'Postgres unavailable; switching to JSON storage:',
-        error.message
-      );
-    }
-  }
-
-  return localProfiles[accountId] || null;
-}
-
-async function putProfile(accountId, data) {
-  localProfiles[accountId] = data;
-
-  let localWriteError = null;
-
-  try {
-    saveLocalProfiles();
-  } catch (error) {
-    localWriteError = error;
-
-    console.error(
-      'Local profile save failed:',
-      error.message
+// مدیریت تصویر مشترک بیلبورد
+async function getBillboardImage() {
+  if (pool) {
+    const result = await pool.query(
+      `SELECT setting_value
+       FROM city_settings
+       WHERE setting_key = $1`,
+      ['billboard_image']
     );
+
+    return result.rows[0]?.setting_value?.dataUrl || null;
   }
 
-  if (databaseReady && pool) {
-    try {
-      await pool.query(`
-        INSERT INTO player_profiles(
-          account_id,
-          save_data,
-          updated_at
-        )
-        VALUES($1, $2::jsonb, NOW())
-
-        ON CONFLICT(account_id)
-        DO UPDATE SET
-          save_data = EXCLUDED.save_data,
-          updated_at = NOW()
-      `, [accountId, JSON.stringify(data)]);
-
-      return;
-
-    } catch (error) {
-      databaseReady = false;
-
-      console.error(
-        'Postgres save failed; continuing with JSON storage:',
-        error.message
-      );
-    }
-  }
-
-  if (localWriteError) throw localWriteError;
+  return localWorld.billboard || null;
 }
 
-async function saveWorldState() {
-  worldState.houses = cleanHouseLots(worldState.houses);
-
-  let localWriteError = null;
-
-  try {
-    saveLocalWorld();
-  } catch (error) {
-    localWriteError = error;
-
-    console.error(
-      'Local world save failed:',
-      error.message
+async function setBillboardImage(dataUrl) {
+  if (pool) {
+    await pool.query(
+      `INSERT INTO city_settings(
+         setting_key, setting_value, updated_at
+       )
+       VALUES($1, $2::jsonb, NOW())
+       ON CONFLICT(setting_key)
+       DO UPDATE SET
+         setting_value = EXCLUDED.setting_value,
+         updated_at = NOW()`,
+      [
+        'billboard_image',
+        JSON.stringify({ dataUrl })
+      ]
     );
+  } else {
+    await withLocalQueue(() => {
+      localWorld.billboard = dataUrl;
+      writeJsonAtomic(WORLD_FILE, localWorld);
+    });
   }
-
-  if (databaseReady && pool) {
-    try {
-      await pool.query(`
-        INSERT INTO wolf_world_state(
-          state_key,
-          state_data,
-          updated_at
-        )
-        VALUES('houses', $1::jsonb, NOW())
-
-        ON CONFLICT(state_key)
-        DO UPDATE SET
-          state_data = EXCLUDED.state_data,
-          updated_at = NOW()
-      `, [JSON.stringify({
-        houses: worldState.houses
-      })]);
-
-      return;
-
-    } catch (error) {
-      databaseReady = false;
-
-      console.error(
-        'Postgres world save failed; continuing with JSON storage:',
-        error.message
-      );
-    }
-  }
-
-  if (localWriteError) throw localWriteError;
 }
 
-async function initializeStorage() {
-  Object.assign(
-    localProfiles,
-    readJson(PROFILE_FILE, {})
+async function deleteBillboardImage() {
+  if (pool) {
+    await pool.query(
+      'DELETE FROM city_settings WHERE setting_key = $1',
+      ['billboard_image']
+    );
+  } else {
+    await withLocalQueue(() => {
+      localWorld.billboard = null;
+      writeJsonAtomic(WORLD_FILE, localWorld);
+    });
+  }
+}
+
+function parseImageDataUrl(value) {
+  if (typeof value !== 'string') return null;
+
+  const match = value.match(
+    /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/
   );
 
-  const localWorld = readJson(WORLD_FILE, {});
+  if (!match) return null;
 
-  worldState.houses = cleanHouseLots(localWorld.houses);
+  const mime = match[1];
+  const bytes = Buffer.from(match[2], 'base64');
 
-  if (!process.env.DATABASE_URL) {
-    console.warn(
-      'DATABASE_URL missing. Using local JSON save files.'
-    );
-
-    return;
+  if (
+    !bytes.length ||
+    bytes.length > MAX_BILLBOARD_BYTES
+  ) {
+    return null;
   }
 
-  try {
-    const { Pool } = require('pg');
-
-    pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
-      max: 5
-    });
-
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS player_profiles (
-        account_id TEXT PRIMARY KEY,
-        save_data JSONB NOT NULL DEFAULT '{}'::jsonb,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS wolf_world_state (
-        state_key TEXT PRIMARY KEY,
-        state_data JSONB NOT NULL DEFAULT '{}'::jsonb,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-
-    // Copy JSON profiles into an empty database
-    // without replacing existing database records.
-    for (const [accountId, data] of Object.entries(localProfiles)) {
-      await pool.query(`
-        INSERT INTO player_profiles(
-          account_id,
-          save_data,
-          updated_at
-        )
-        VALUES($1, $2::jsonb, NOW())
-
-        ON CONFLICT(account_id) DO NOTHING
-      `, [accountId, JSON.stringify(data)]);
-    }
-
-    // Refresh local backup from Postgres.
-    const profileRows = await pool.query(
-      'SELECT account_id, save_data FROM player_profiles'
+  const isPng =
+    mime === 'image/png' &&
+    bytes.length >= 8 &&
+    bytes.subarray(0, 8).equals(
+      Buffer.from([
+        137, 80, 78, 71, 13, 10, 26, 10
+      ])
     );
 
-    for (const row of profileRows.rows) {
-      localProfiles[row.account_id] = row.save_data;
-    }
+  const isJpeg =
+    mime === 'image/jpeg' &&
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff;
 
-    saveLocalProfiles();
+  const isWebp =
+    mime === 'image/webp' &&
+    bytes.length >= 12 &&
+    bytes.toString('ascii', 0, 4) === 'RIFF' &&
+    bytes.toString('ascii', 8, 12) === 'WEBP';
 
-    const worldResult = await pool.query(
-      "SELECT state_data FROM wolf_world_state WHERE state_key = 'houses'"
-    );
-
-    if (worldResult.rows[0]?.state_data) {
-      worldState.houses = cleanHouseLots(
-        worldResult.rows[0].state_data.houses
-      );
-
-    } else {
-      await pool.query(`
-        INSERT INTO wolf_world_state(
-          state_key,
-          state_data,
-          updated_at
-        )
-        VALUES('houses', $1::jsonb, NOW())
-
-        ON CONFLICT(state_key) DO NOTHING
-      `, [JSON.stringify({
-        houses: worldState.houses
-      })]);
-    }
-
-    saveLocalWorld();
-
-    databaseReady = true;
-
-    console.log(
-      'Postgres storage ready; local JSON backup is also active.'
-    );
-
-  } catch (error) {
-    databaseReady = false;
-
-    console.warn(
-      'Postgres is unavailable. WOLF CITY will use local JSON files:',
-      error.message
-    );
-  }
+  return (isPng || isJpeg || isWebp)
+    ? value
+    : null;
 }
 
-const io = new Server(server, {
-  cors: { origin: '*' },
-  pingInterval: 25000,
-  pingTimeout: 20000
-});
+function secureEquals(a, b) {
+  const aa = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
 
-app.get('/', (req, res) => {
+  return (
+    aa.length === bb.length &&
+    aa.length > 0 &&
+    crypto.timingSafeEqual(aa, bb)
+  );
+}
+
+// وضعیت سرور
+app.get('/', (_req, res) => {
   res.send('WOLF CITY SERVER IS ONLINE!');
 });
 
-app.get('/status', (req, res) => {
+app.get('/status', async (_req, res) => {
+  let databaseReady = false;
+
+  if (pool) {
+    try {
+      await pool.query('SELECT 1');
+      databaseReady = true;
+    } catch (_) {}
+  }
+
   res.json({
     name: 'wolf.city',
     online: true,
     serverId: SERVER_ID,
     players: players.size,
     capacity: CAPACITY,
-    persistentStorage: databaseReady,
-    storageMode: databaseReady
-      ? 'postgres+json-backup'
-      : 'local-json'
+    persistentStorage: !!pool && databaseReady,
+    databaseReady,
+    billboardSync: !!pool,
+    operatorAuthConfigured: !!OPERATOR_SECRET
   });
 });
 
+// رویدادهای بازیکنان
 io.on('connection', socket => {
 
-  // JOIN GAME
+  // ورود امن اپراتور برای امکانات سروری
+  socket.on('operatorAuth', payload => {
+    if (
+      !OPERATOR_SECRET ||
+      !secureEquals(payload?.secret, OPERATOR_SECRET)
+    ) {
+      socket.data.isOperator = false;
+
+      socket.emit('operatorAuthResult', {
+        ok: false,
+        message: 'احراز هویت اپراتور انجام نشد.'
+      });
+
+      return;
+    }
+
+    socket.data.isOperator = true;
+
+    socket.emit('operatorAuthResult', {
+      ok: true
+    });
+  });
+
+  // ورود بازیکن
   socket.on('joinGame', async data => {
     if (players.has(socket.id)) return;
 
@@ -455,7 +363,10 @@ io.on('connection', socket => {
       });
     }
 
-    if (data?.serverId && data.serverId !== SERVER_ID) {
+    if (
+      data?.serverId &&
+      data.serverId !== SERVER_ID
+    ) {
       return socket.emit('joinRejected', {
         message: 'سرور انتخاب‌شده معتبر نیست.'
       });
@@ -469,66 +380,89 @@ io.on('connection', socket => {
       });
     }
 
-    try {
-      const saveData = await enqueueWrite(async () => {
-        let saved = await getProfile(accountId);
-
-        if (!saved) {
-          saved = cleanSave(data?.initialSaveData || {});
-
-          saved.version = 6;
-
-          saved.profile = {
-            ...(saved.profile || {}),
-            accountId,
-            playerName: cleanName(data?.name)
-          };
-
-          const initialMoney = Number(data?.initialBalance);
-
-          saved.money =
-            Number.isSafeInteger(initialMoney) &&
-            initialMoney >= 0
-              ? Math.min(initialMoney, 1000000000)
-              : (
-                  Number.isSafeInteger(Number(saved.money)) &&
-                  Number(saved.money) >= 0
-                    ? Number(saved.money)
-                    : 300
-                );
-
-          await putProfile(accountId, saved);
-        }
-
-        return saved;
+    if (accountSockets.has(accountId)) {
+      return socket.emit('joinRejected', {
+        message: 'این حساب از دستگاه دیگری وارد بازی شده است.'
       });
+    }
+
+    accountSockets.set(accountId, socket.id);
+
+    try {
+      let saveData;
+
+      const newProfile = initialProfile(
+        accountId,
+        data?.name,
+        data?.initialSaveData,
+        data?.initialBalance
+      );
+
+      if (pool) {
+        const client = await pool.connect();
+
+        try {
+          await client.query('BEGIN');
+
+          await client.query(
+            `INSERT INTO player_profiles(
+               account_id, save_data, updated_at
+             )
+             VALUES($1, $2::jsonb, NOW())
+             ON CONFLICT(account_id) DO NOTHING`,
+            [
+              accountId,
+              JSON.stringify(newProfile)
+            ]
+          );
+
+          const result = await client.query(
+            `SELECT save_data
+             FROM player_profiles
+             WHERE account_id = $1
+             FOR UPDATE`,
+            [accountId]
+          );
+
+          saveData =
+            result.rows[0]?.save_data || newProfile;
+
+          await client.query('COMMIT');
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      } else {
+        saveData = await withLocalQueue(() => {
+          if (!localProfiles[accountId]) {
+            localProfiles[accountId] = newProfile;
+            writeJsonAtomic(PROFILE_FILE, localProfiles);
+          }
+
+          return clone(localProfiles[accountId]);
+        });
+      }
 
       const player = {
         id: socket.id,
         accountId,
         serverId: SERVER_ID,
+        name: cleanName(data?.name),
 
-        name: cleanName(
-          data?.name || saveData.profile?.playerName
-        ),
-
-        skin: String(
-          data?.skin ||
-          saveData.profile?.selectedSkin ||
-          'wanderer'
-        ).slice(0, 32),
+        skin: String(data?.skin || 'wanderer')
+          .replace(/[<>]/g, '')
+          .slice(0, 32),
 
         x: clamp(data?.x, -280, 330),
         y: clamp(data?.y, -10, 100),
-        z: clamp(data?.z, -145, 180),
-
+        z: clamp(data?.z, -145, 170),
         yaw: clamp(data?.yaw, -1000, 1000),
+
         visible: data?.visible !== false,
         moving: false,
-
-        currentJob: cleanJob(
-          data?.currentJob || saveData.currentJob
-        )
+        currentJob: cleanJob(data?.currentJob)
       };
 
       players.set(socket.id, player);
@@ -544,73 +478,120 @@ io.on('connection', socket => {
       });
 
       socket.emit('walletBalance', {
-        balance: Math.max(
-          0,
-          Math.floor(Number(saveData.money) || 0)
-        )
+        balance: toMoney(saveData.money) ?? 0
       });
-
-      socket.emit('houseLots', worldState.houses);
 
       socket.broadcast.emit('playerJoined', player);
 
       broadcastWalletPlayers();
 
+      // ارسال تصویر بیلبورد برای نسخه‌های HTML دارای پشتیبانی سروری
+      try {
+        const billboard = await getBillboardImage();
+
+        socket.emit('billboardImage', {
+          dataUrl: billboard
+        });
+      } catch (error) {
+        console.error('Billboard load failed:', error);
+      }
+
     } catch (error) {
-      console.error('join/load error:', error);
+      accountSockets.delete(accountId);
 
       socket.emit('joinRejected', {
         message: 'بارگذاری اطلاعات بازیکن ناموفق بود.'
       });
+
+      console.error('join/load error:', error);
     }
   });
 
-  // SAVE PLAYER INFORMATION
+  // ذخیره اطلاعات بازیکن
   socket.on('savePlayerData', async payload => {
     const player = players.get(socket.id);
 
     if (!player?.accountId) return;
 
     try {
-      await enqueueWrite(async () => {
-        const incoming = cleanSave(payload?.data);
+      const incoming = cleanSave(payload?.data);
 
-        const old =
-          await getProfile(player.accountId) || {};
+      incoming.version = 6;
 
-        const data = {
-          ...old,
-          ...incoming
-        };
+      incoming.profile = {
+        ...(isObject(incoming.profile)
+          ? incoming.profile
+          : {}),
+        accountId: player.accountId,
+        playerName: player.name
+      };
 
-        data.version = 6;
+      await withAccountQueue(
+        player.accountId,
+        async () => {
+          if (pool) {
+            const client = await pool.connect();
 
-        data.profile = {
-          ...(old.profile || {}),
-          ...(incoming.profile || {}),
-          accountId: player.accountId,
-          playerName: player.name
-        };
+            try {
+              await client.query('BEGIN');
 
-        // Do not let an old browser save roll back
-        // a newer server wallet value.
-        if (
-          Number.isSafeInteger(Number(old.money)) &&
-          Number(old.money) >= 0
-        ) {
-          data.money = Number(old.money);
+              const result = await client.query(
+                `SELECT save_data
+                 FROM player_profiles
+                 WHERE account_id = $1
+                 FOR UPDATE`,
+                [player.accountId]
+              );
 
-        } else {
-          const value = Number(incoming.money);
+              const old =
+                result.rows[0]?.save_data || {};
 
-          data.money =
-            Number.isSafeInteger(value) && value >= 0
-              ? value
-              : 300;
+              // موجودی قبلی سرور با ذخیره قدیمی مرورگر جایگزین نشود.
+              if (old.money !== undefined) {
+                incoming.money = toMoney(old.money) ?? 0;
+              }
+
+              await client.query(
+                `INSERT INTO player_profiles(
+                   account_id, save_data, updated_at
+                 )
+                 VALUES($1, $2::jsonb, NOW())
+                 ON CONFLICT(account_id)
+                 DO UPDATE SET
+                   save_data = EXCLUDED.save_data,
+                   updated_at = NOW()`,
+                [
+                  player.accountId,
+                  JSON.stringify(incoming)
+                ]
+              );
+
+              await client.query('COMMIT');
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            } finally {
+              client.release();
+            }
+          } else {
+            await withLocalQueue(() => {
+              const old =
+                localProfiles[player.accountId] || {};
+
+              if (old.money !== undefined) {
+                incoming.money = toMoney(old.money) ?? 0;
+              }
+
+              localProfiles[player.accountId] = incoming;
+
+              writeJsonAtomic(
+                PROFILE_FILE,
+                localProfiles
+              );
+            });
+          }
         }
-
-        await putProfile(player.accountId, data);
-      });
+      );
 
       socket.emit('playerDataSaved', {
         ok: true,
@@ -618,7 +599,7 @@ io.on('connection', socket => {
       });
 
     } catch (error) {
-      console.error('player data save failed:', error);
+      console.error('savePlayerData failed:', error);
 
       socket.emit('playerDataSaved', {
         ok: false,
@@ -627,44 +608,99 @@ io.on('connection', socket => {
     }
   });
 
-  // SAVE MONEY
-  socket.on('walletSync', async value => {
+  // سازگاری با HTML فعلی بازی:
+  // کلاینت موجودی نهایی را ارسال می‌کند.
+  // برای جلوگیری از تقلب اقتصادی کامل، بعداً باید رویدادهای
+  // جداگانه خرید، دریافت جایزه و خرج‌کردن به سرور منتقل شوند.
+  socket.on('walletSync', async payload => {
     const player = players.get(socket.id);
 
     if (!player?.accountId) return;
 
-    const balance = Number(value?.balance);
+    const balance = toMoney(payload?.balance);
 
-    if (
-      !Number.isSafeInteger(balance) ||
-      balance < 0 ||
-      balance > 1000000000
-    ) return;
+    if (balance === null) return;
 
     try {
-      await enqueueWrite(async () => {
-        const data =
-          await getProfile(player.accountId) || {};
+      await withAccountQueue(
+        player.accountId,
+        async () => {
+          if (pool) {
+            const client = await pool.connect();
 
-        data.money = balance;
+            try {
+              await client.query('BEGIN');
 
-        data.profile = {
-          ...(data.profile || {}),
-          accountId: player.accountId,
-          playerName: player.name
-        };
+              await client.query(
+                `INSERT INTO player_profiles(
+                   account_id, save_data, updated_at
+                 )
+                 VALUES(
+                   $1,
+                   jsonb_build_object('money', $2::bigint),
+                   NOW()
+                 )
+                 ON CONFLICT(account_id) DO NOTHING`,
+                [player.accountId, balance]
+              );
 
-        await putProfile(player.accountId, data);
-      });
+              const result = await client.query(
+                `SELECT save_data
+                 FROM player_profiles
+                 WHERE account_id = $1
+                 FOR UPDATE`,
+                [player.accountId]
+              );
+
+              const data =
+                result.rows[0]?.save_data || {};
+
+              data.money = balance;
+
+              await client.query(
+                `UPDATE player_profiles
+                 SET save_data = $2::jsonb,
+                     updated_at = NOW()
+                 WHERE account_id = $1`,
+                [
+                  player.accountId,
+                  JSON.stringify(data)
+                ]
+              );
+
+              await client.query('COMMIT');
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            } finally {
+              client.release();
+            }
+          } else {
+            await withLocalQueue(() => {
+              const data =
+                localProfiles[player.accountId] || {};
+
+              data.money = balance;
+
+              localProfiles[player.accountId] = data;
+
+              writeJsonAtomic(
+                PROFILE_FILE,
+                localProfiles
+              );
+            });
+          }
+        }
+      );
 
       socket.emit('walletBalance', { balance });
 
     } catch (error) {
-      console.error('wallet save failed:', error);
+      console.error('walletSync failed:', error);
     }
   });
 
-  // TRANSFER MONEY
+  // انتقال پول بین بازیکنان
   socket.on('transferRequest', async request => {
     const sender = players.get(socket.id);
 
@@ -674,7 +710,7 @@ io.on('connection', socket => {
       request?.recipientAccountId
     );
 
-    const amount = Number(request?.amount);
+    const amount = toMoney(request?.amount);
 
     const fail = message => {
       socket.emit('transferResult', {
@@ -690,73 +726,168 @@ io.on('connection', socket => {
       return fail('گیرنده معتبر نیست.');
     }
 
-    if (
-      !Number.isSafeInteger(amount) ||
-      amount <= 0
-    ) {
+    if (!amount || amount <= 0) {
       return fail('مبلغ معتبر نیست.');
     }
 
     const recipient = Array.from(players.values())
-      .find(item => item.accountId === recipientId);
+      .find(p => p.accountId === recipientId);
 
     if (!recipient) {
       return fail('این بازیکن آنلاین نیست.');
     }
 
     try {
-      const result = await enqueueWrite(async () => {
-        const senderData =
-          await getProfile(sender.accountId) || {};
+      const resultData = await withAccountQueue(
+        sender.accountId,
+        async () => {
+          if (pool) {
+            const client = await pool.connect();
 
-        const recipientData =
-          await getProfile(recipientId) || {};
+            try {
+              await client.query('BEGIN');
 
-        const senderBalance = Math.max(
-          0,
-          Math.floor(Number(senderData.money) || 0)
-        );
+              // قفل‌کردن همیشه با ترتیب یکسان برای جلوگیری از deadlock
+              const ids = [
+                sender.accountId,
+                recipientId
+              ].sort();
 
-        const recipientBalance = Math.max(
-          0,
-          Math.floor(Number(recipientData.money) || 0)
-        );
+              const rows = {};
 
-        if (amount > senderBalance) {
-          return {
-            ok: false,
-            message: 'موجودی کافی نیست.'
-          };
+              for (const id of ids) {
+                const row = await client.query(
+                  `SELECT save_data
+                   FROM player_profiles
+                   WHERE account_id = $1
+                   FOR UPDATE`,
+                  [id]
+                );
+
+                if (!row.rowCount) {
+                  throw new Error('profile_missing');
+                }
+
+                rows[id] = row.rows[0].save_data || {};
+              }
+
+              const from = rows[sender.accountId];
+              const to = rows[recipientId];
+
+              const fromBalance =
+                toMoney(from.money) ?? 0;
+
+              const toBalance =
+                toMoney(to.money) ?? 0;
+
+              if (amount > fromBalance) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'موجودی کافی نیست.'
+                };
+              }
+
+              if (toBalance > MAX_MONEY - amount) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'موجودی گیرنده بیش از حد مجاز می‌شود.'
+                };
+              }
+
+              from.money = fromBalance - amount;
+              to.money = toBalance + amount;
+
+              for (const id of ids) {
+                const profile =
+                  id === sender.accountId
+                    ? from
+                    : to;
+
+                await client.query(
+                  `UPDATE player_profiles
+                   SET save_data = $2::jsonb,
+                       updated_at = NOW()
+                   WHERE account_id = $1`,
+                  [id, JSON.stringify(profile)]
+                );
+              }
+
+              await client.query('COMMIT');
+
+              return {
+                balance: from.money,
+                recipientBalance: to.money
+              };
+
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            } finally {
+              client.release();
+            }
+          }
+
+          return withLocalQueue(() => {
+            const from =
+              localProfiles[sender.accountId] || {};
+
+            const to =
+              localProfiles[recipientId] || {};
+
+            const fromBalance =
+              toMoney(from.money) ?? 0;
+
+            const toBalance =
+              toMoney(to.money) ?? 0;
+
+            if (amount > fromBalance) {
+              return {
+                error: 'موجودی کافی نیست.'
+              };
+            }
+
+            if (toBalance > MAX_MONEY - amount) {
+              return {
+                error: 'موجودی گیرنده بیش از حد مجاز می‌شود.'
+              };
+            }
+
+            from.money = fromBalance - amount;
+            to.money = toBalance + amount;
+
+            localProfiles[sender.accountId] = from;
+            localProfiles[recipientId] = to;
+
+            writeJsonAtomic(
+              PROFILE_FILE,
+              localProfiles
+            );
+
+            return {
+              balance: from.money,
+              recipientBalance: to.money
+            };
+          });
         }
+      );
 
-        senderData.money = senderBalance - amount;
-        recipientData.money = recipientBalance + amount;
-
-        await putProfile(sender.accountId, senderData);
-        await putProfile(recipientId, recipientData);
-
-        return {
-          ok: true,
-          senderBalance: senderData.money,
-          recipientBalance: recipientData.money
-        };
-      });
-
-      if (!result.ok) {
-        return fail(result.message);
+      if (resultData.error) {
+        return fail(resultData.error);
       }
 
       socket.emit('transferResult', {
         ok: true,
         amount,
         recipientName: recipient.name,
-        balance: result.senderBalance
+        balance: resultData.balance
       });
 
       for (const [id, online] of players) {
         if (online.accountId === recipientId) {
           io.to(id).emit('walletUpdate', {
-            balance: result.recipientBalance
+            balance: resultData.recipientBalance
           });
         }
       }
@@ -768,12 +899,17 @@ io.on('connection', socket => {
     }
   });
 
-  // SEND HOUSE DATA
-  socket.on('requestHouseLots', () => {
-    socket.emit('houseLots', worldState.houses);
+  // ارسال فهرست خانه‌ها
+  socket.on('requestHouseLots', async () => {
+    try {
+      socket.emit('houseLots', await getHouseLots());
+    } catch (error) {
+      console.error('house list failed:', error);
+      socket.emit('houseLots', []);
+    }
   });
 
-  // BUY HOUSE
+  // خرید خانه
   socket.on('buyHouse', async request => {
     const player = players.get(socket.id);
 
@@ -781,102 +917,201 @@ io.on('connection', socket => {
 
     const lotId = Number(request?.lotId);
     const houseType = String(request?.houseType || '');
-    const price = housePrices[houseType];
-
-    const fail = message => {
-      socket.emit('houseActionResult', {
-        ok: false,
-        action: 'buy',
-        message
-      });
-    };
 
     if (
       !Number.isInteger(lotId) ||
       lotId < 0 ||
-      lotId >= 6 ||
-      !price
+      lotId >= MAX_HOUSE_LOTS ||
+      !Object.prototype.hasOwnProperty.call(
+        HOUSE_TYPES,
+        houseType
+      )
     ) {
-      return fail('انتخاب خانه معتبر نیست.');
+      return emitHouseResult(socket, {
+        ok: false,
+        message: 'مدل خانه یا زمین معتبر نیست.'
+      });
     }
 
+    const price = HOUSE_TYPES[houseType];
+
     try {
-      const result = await enqueueWrite(async () => {
-        const lot = worldState.houses[lotId];
+      const result = await withAccountQueue(
+        player.accountId,
+        async () => {
+          if (pool) {
+            const client = await pool.connect();
 
-        if (lot?.ownerAccountId) {
-          return {
-            ok: false,
-            message: 'این زمین قبلاً خریداری شده است.'
-          };
-        }
+            try {
+              await client.query('BEGIN');
 
-        const data =
-          await getProfile(player.accountId) || {};
+              const profileResult = await client.query(
+                `SELECT save_data
+                 FROM player_profiles
+                 WHERE account_id = $1
+                 FOR UPDATE`,
+                [player.accountId]
+              );
 
-        const balance = Math.max(
-          0,
-          Math.floor(Number(data.money) || 0)
-        );
+              if (!profileResult.rowCount) {
+                throw new Error('profile_missing');
+              }
 
-        if (balance < price) {
-          return {
-            ok: false,
-            message: 'سکه کافی نداری.'
-          };
-        }
+              const profile =
+                profileResult.rows[0].save_data || {};
 
-        data.money = balance - price;
+              const balance =
+                toMoney(profile.money) ?? 0;
 
-        data.profile = {
-          ...(data.profile || {}),
-          accountId: player.accountId,
-          playerName: player.name
-        };
+              const lotResult = await client.query(
+                `SELECT lot_id
+                 FROM city_houses
+                 WHERE lot_id = $1
+                 FOR UPDATE`,
+                [lotId]
+              );
 
-        worldState.houses[lotId] = {
-          lotId,
-          ownerAccountId: player.accountId,
-          ownerName: player.name,
-          houseType,
-          houseData: {
-            furniture: []
+              if (lotResult.rowCount) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'این زمین قبلاً خریداری شده است.'
+                };
+              }
+
+              if (balance < price) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'سکه کافی برای خرید این خانه نداری.'
+                };
+              }
+
+              profile.money = balance - price;
+
+              await client.query(
+                `UPDATE player_profiles
+                 SET save_data = $2::jsonb,
+                     updated_at = NOW()
+                 WHERE account_id = $1`,
+                [
+                  player.accountId,
+                  JSON.stringify(profile)
+                ]
+              );
+
+              await client.query(
+                `INSERT INTO city_houses(
+                   lot_id,
+                   owner_account_id,
+                   owner_name,
+                   house_type,
+                   house_data,
+                   updated_at
+                 )
+                 VALUES($1, $2, $3, $4, $5::jsonb, NOW())`,
+                [
+                  lotId,
+                  player.accountId,
+                  player.name,
+                  houseType,
+                  JSON.stringify({ furniture: [] })
+                ]
+              );
+
+              await client.query('COMMIT');
+
+              return {
+                balance: profile.money
+              };
+
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            } finally {
+              client.release();
+            }
           }
-        };
 
-        await putProfile(player.accountId, data);
-        await saveWorldState();
+          return withLocalQueue(() => {
+            if (localWorld.houses[String(lotId)]) {
+              return {
+                error: 'این زمین قبلاً خریداری شده است.'
+              };
+            }
 
-        return {
-          ok: true,
-          balance: data.money
-        };
-      });
+            const profile =
+              localProfiles[player.accountId] || {};
 
-      if (!result.ok) {
-        return fail(result.message);
+            const balance =
+              toMoney(profile.money) ?? 0;
+
+            if (balance < price) {
+              return {
+                error: 'سکه کافی برای خرید این خانه نداری.'
+              };
+            }
+
+            profile.money = balance - price;
+
+            localProfiles[player.accountId] = profile;
+
+            localWorld.houses[String(lotId)] = {
+              lotId,
+              ownerAccountId: player.accountId,
+              ownerName: player.name,
+              houseType,
+              houseData: { furniture: [] }
+            };
+
+            writeJsonAtomic(
+              PROFILE_FILE,
+              localProfiles
+            );
+
+            writeJsonAtomic(
+              WORLD_FILE,
+              localWorld
+            );
+
+            return {
+              balance: profile.money
+            };
+          });
+        }
+      );
+
+      if (result.error) {
+        return emitHouseResult(socket, {
+          ok: false,
+          message: result.error
+        });
       }
 
-      socket.emit('houseActionResult', {
+      emitHouseResult(socket, {
         ok: true,
         action: 'buy',
+        lotId,
         balance: result.balance
       });
 
-      socket.emit('walletUpdate', {
+      io.emit('houseLots', await getHouseLots());
+
+      socket.emit('walletBalance', {
         balance: result.balance
       });
-
-      io.emit('houseLots', worldState.houses);
 
     } catch (error) {
-      console.error('buyHouse failed:', error);
+      console.error('buy house failed:', error);
 
-      fail('ثبت خرید خانه انجام نشد؛ دوباره تلاش کن.');
+      emitHouseResult(socket, {
+        ok: false,
+        message: 'خرید خانه انجام نشد؛ دوباره تلاش کن.'
+      });
     }
   });
 
-  // BUY HOUSE FURNITURE
+  // خرید وسایل خانه
   socket.on('buyHouseFurniture', async request => {
     const player = players.get(socket.id);
 
@@ -884,135 +1119,522 @@ io.on('connection', socket => {
 
     const lotId = Number(request?.lotId);
     const itemId = String(request?.itemId || '');
-    const price = furniturePrices[itemId];
-
-    const fail = message => {
-      socket.emit('houseActionResult', {
-        ok: false,
-        action: 'furniture',
-        message
-      });
-    };
 
     if (
       !Number.isInteger(lotId) ||
       lotId < 0 ||
-      lotId >= 6 ||
-      !price
+      lotId >= MAX_HOUSE_LOTS ||
+      !Object.prototype.hasOwnProperty.call(
+        HOUSE_FURNITURE,
+        itemId
+      )
     ) {
-      return fail('وسیله انتخاب‌شده معتبر نیست.');
+      return emitHouseResult(socket, {
+        ok: false,
+        message: 'وسیله معتبر نیست.'
+      });
     }
 
+    const price = HOUSE_FURNITURE[itemId];
+
     try {
-      const result = await enqueueWrite(async () => {
-        const lot = worldState.houses[lotId];
+      const result = await withAccountQueue(
+        player.accountId,
+        async () => {
+          if (pool) {
+            const client = await pool.connect();
 
-        if (
-          !lot ||
-          lot.ownerAccountId !== player.accountId
-        ) {
-          return {
-            ok: false,
-            message: 'فقط صاحب خانه می‌تواند وسیله بخرد.'
-          };
+            try {
+              await client.query('BEGIN');
+
+              const profileResult = await client.query(
+                `SELECT save_data
+                 FROM player_profiles
+                 WHERE account_id = $1
+                 FOR UPDATE`,
+                [player.accountId]
+              );
+
+              if (!profileResult.rowCount) {
+                throw new Error('profile_missing');
+              }
+
+              const profile =
+                profileResult.rows[0].save_data || {};
+
+              const balance =
+                toMoney(profile.money) ?? 0;
+
+              const houseResult = await client.query(
+                `SELECT owner_account_id, house_data
+                 FROM city_houses
+                 WHERE lot_id = $1
+                 FOR UPDATE`,
+                [lotId]
+              );
+
+              if (
+                !houseResult.rowCount ||
+                houseResult.rows[0].owner_account_id !==
+                  player.accountId
+              ) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'فقط صاحب خانه می‌تواند وسایل بخرد.'
+                };
+              }
+
+              const houseData =
+                isObject(houseResult.rows[0].house_data)
+                  ? houseResult.rows[0].house_data
+                  : {};
+
+              houseData.furniture =
+                Array.isArray(houseData.furniture)
+                  ? houseData.furniture
+                  : [];
+
+              if (houseData.furniture.includes(itemId)) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'این وسیله را قبلاً خریده‌ای.'
+                };
+              }
+
+              if (balance < price) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'سکه کافی نداری.'
+                };
+              }
+
+              profile.money = balance - price;
+              houseData.furniture.push(itemId);
+
+              await client.query(
+                `UPDATE player_profiles
+                 SET save_data = $2::jsonb,
+                     updated_at = NOW()
+                 WHERE account_id = $1`,
+                [
+                  player.accountId,
+                  JSON.stringify(profile)
+                ]
+              );
+
+              await client.query(
+                `UPDATE city_houses
+                 SET house_data = $2::jsonb,
+                     updated_at = NOW()
+                 WHERE lot_id = $1`,
+                [
+                  lotId,
+                  JSON.stringify(houseData)
+                ]
+              );
+
+              await client.query('COMMIT');
+
+              return {
+                balance: profile.money
+              };
+
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            } finally {
+              client.release();
+            }
+          }
+
+          return withLocalQueue(() => {
+            const house =
+              localWorld.houses[String(lotId)];
+
+            if (
+              !house ||
+              house.ownerAccountId !== player.accountId
+            ) {
+              return {
+                error: 'فقط صاحب خانه می‌تواند وسایل بخرد.'
+              };
+            }
+
+            const profile =
+              localProfiles[player.accountId] || {};
+
+            const balance =
+              toMoney(profile.money) ?? 0;
+
+            house.houseData =
+              isObject(house.houseData)
+                ? house.houseData
+                : { furniture: [] };
+
+            house.houseData.furniture =
+              Array.isArray(house.houseData.furniture)
+                ? house.houseData.furniture
+                : [];
+
+            if (house.houseData.furniture.includes(itemId)) {
+              return {
+                error: 'این وسیله را قبلاً خریده‌ای.'
+              };
+            }
+
+            if (balance < price) {
+              return {
+                error: 'سکه کافی نداری.'
+              };
+            }
+
+            profile.money = balance - price;
+            house.houseData.furniture.push(itemId);
+
+            localProfiles[player.accountId] = profile;
+            localWorld.houses[String(lotId)] = house;
+
+            writeJsonAtomic(
+              PROFILE_FILE,
+              localProfiles
+            );
+
+            writeJsonAtomic(
+              WORLD_FILE,
+              localWorld
+            );
+
+            return {
+              balance: profile.money
+            };
+          });
         }
+      );
 
-        const furniture = Array.isArray(
-          lot.houseData?.furniture
-        )
-          ? lot.houseData.furniture
-          : [];
-
-        if (furniture.includes(itemId)) {
-          return {
-            ok: false,
-            message: 'این وسیله قبلاً خریداری شده است.'
-          };
-        }
-
-        const data =
-          await getProfile(player.accountId) || {};
-
-        const balance = Math.max(
-          0,
-          Math.floor(Number(data.money) || 0)
-        );
-
-        if (balance < price) {
-          return {
-            ok: false,
-            message: 'سکه کافی نداری.'
-          };
-        }
-
-        data.money = balance - price;
-
-        lot.houseData = {
-          ...(lot.houseData || {}),
-          furniture: [...furniture, itemId]
-        };
-
-        await putProfile(player.accountId, data);
-        await saveWorldState();
-
-        return {
-          ok: true,
-          balance: data.money
-        };
-      });
-
-      if (!result.ok) {
-        return fail(result.message);
+      if (result.error) {
+        return emitHouseResult(socket, {
+          ok: false,
+          message: result.error
+        });
       }
 
-      socket.emit('houseActionResult', {
+      emitHouseResult(socket, {
         ok: true,
         action: 'furniture',
+        lotId,
+        itemId,
         balance: result.balance
       });
 
-      socket.emit('walletUpdate', {
+      io.emit('houseLots', await getHouseLots());
+
+      socket.emit('walletBalance', {
         balance: result.balance
       });
-
-      io.emit('houseLots', worldState.houses);
 
     } catch (error) {
-      console.error('buyHouseFurniture failed:', error);
+      console.error('buy furniture failed:', error);
 
-      fail('ذخیره وسیله خانه انجام نشد؛ دوباره تلاش کن.');
+      emitHouseResult(socket, {
+        ok: false,
+        message: 'خرید وسیله انجام نشد.'
+      });
     }
   });
 
-  // PING
+  // کد هدیه یلدا: ۲۰۰۰ سکه، فقط یک بار برای هر حساب
+  socket.on('redeemGiftCode', async request => {
+    const player = players.get(socket.id);
+
+    if (!player?.accountId) return;
+
+    const code = normalizeGiftCode(request?.code);
+
+    const fail = message => {
+      socket.emit('giftRedeemResult', {
+        ok: false,
+        message
+      });
+    };
+
+    if (code !== YALDA_CODE) {
+      return fail('کد هدیه معتبر نیست.');
+    }
+
+    try {
+      const result = await withAccountQueue(
+        player.accountId,
+        async () => {
+          if (pool) {
+            const client = await pool.connect();
+
+            try {
+              await client.query('BEGIN');
+
+              const profileResult = await client.query(
+                `SELECT save_data
+                 FROM player_profiles
+                 WHERE account_id = $1
+                 FOR UPDATE`,
+                [player.accountId]
+              );
+
+              if (!profileResult.rowCount) {
+                throw new Error('profile_missing');
+              }
+
+              const profile =
+                profileResult.rows[0].save_data || {};
+
+              const redemption = await client.query(
+                `INSERT INTO gift_redemptions(
+                   account_id, code, amount
+                 )
+                 VALUES($1, $2, $3)
+                 ON CONFLICT(account_id, code)
+                 DO NOTHING
+                 RETURNING account_id`,
+                [
+                  player.accountId,
+                  code,
+                  YALDA_REWARD
+                ]
+              );
+
+              if (!redemption.rowCount) {
+                await client.query('ROLLBACK');
+
+                return {
+                  error: 'این کد را قبلاً استفاده کرده‌ای.'
+                };
+              }
+
+              const balance =
+                toMoney(profile.money) ?? 0;
+
+              profile.money = Math.min(
+                MAX_MONEY,
+                balance + YALDA_REWARD
+              );
+
+              await client.query(
+                `UPDATE player_profiles
+                 SET save_data = $2::jsonb,
+                     updated_at = NOW()
+                 WHERE account_id = $1`,
+                [
+                  player.accountId,
+                  JSON.stringify(profile)
+                ]
+              );
+
+              await client.query('COMMIT');
+
+              return {
+                balance: profile.money
+              };
+
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            } finally {
+              client.release();
+            }
+          }
+
+          return withLocalQueue(() => {
+            const used =
+              Array.isArray(
+                localWorld.giftRedemptions[player.accountId]
+              )
+                ? localWorld.giftRedemptions[player.accountId]
+                : [];
+
+            if (used.includes(code)) {
+              return {
+                error: 'این کد را قبلاً استفاده کرده‌ای.'
+              };
+            }
+
+            const profile =
+              localProfiles[player.accountId] || {};
+
+            const balance =
+              toMoney(profile.money) ?? 0;
+
+            profile.money = Math.min(
+              MAX_MONEY,
+              balance + YALDA_REWARD
+            );
+
+            localProfiles[player.accountId] = profile;
+
+            localWorld.giftRedemptions[player.accountId] = [
+              ...used,
+              code
+            ];
+
+            writeJsonAtomic(
+              PROFILE_FILE,
+              localProfiles
+            );
+
+            writeJsonAtomic(
+              WORLD_FILE,
+              localWorld
+            );
+
+            return {
+              balance: profile.money
+            };
+          });
+        }
+      );
+
+      if (result.error) {
+        return fail(result.error);
+      }
+
+      socket.emit('giftRedeemResult', {
+        ok: true,
+        amount: YALDA_REWARD,
+        balance: result.balance
+      });
+
+      socket.emit('walletBalance', {
+        balance: result.balance
+      });
+
+    } catch (error) {
+      console.error('gift redemption failed:', error);
+
+      fail('ثبت کد هدیه انجام نشد؛ دوباره تلاش کن.');
+    }
+  });
+
+  // دریافت تصویر بیلبورد
+  socket.on('requestBillboardImage', async () => {
+    try {
+      socket.emit('billboardImage', {
+        dataUrl: await getBillboardImage()
+      });
+    } catch (error) {
+      console.error('requestBillboardImage failed:', error);
+
+      socket.emit('billboardImage', {
+        dataUrl: null
+      });
+    }
+  });
+
+  // ثبت تصویر بیلبورد توسط اپراتور
+  socket.on('setBillboardImage', async payload => {
+    if (!socket.data.isOperator) {
+      return socket.emit('billboardImageResult', {
+        ok: false,
+        message: 'دسترسی اپراتور تأیید نشده است.'
+      });
+    }
+
+    const dataUrl = parseImageDataUrl(payload?.dataUrl);
+
+    if (!dataUrl) {
+      return socket.emit('billboardImageResult', {
+        ok: false,
+        message: 'تصویر معتبر نیست یا حجم آن بیشتر از ۵ مگابایت است.'
+      });
+    }
+
+    try {
+      await setBillboardImage(dataUrl);
+
+      io.emit('billboardImageUpdated', {
+        dataUrl
+      });
+
+      socket.emit('billboardImageResult', {
+        ok: true,
+        message: 'تصویر بیلبورد برای همه بازیکنان ثبت شد.'
+      });
+
+    } catch (error) {
+      console.error('set billboard failed:', error);
+
+      socket.emit('billboardImageResult', {
+        ok: false,
+        message: 'ذخیره تصویر بیلبورد انجام نشد.'
+      });
+    }
+  });
+
+  // بازگرداندن تصویر پیش‌فرض بیلبورد
+  socket.on('resetBillboardImage', async () => {
+    if (!socket.data.isOperator) {
+      return socket.emit('billboardImageResult', {
+        ok: false,
+        message: 'دسترسی اپراتور تأیید نشده است.'
+      });
+    }
+
+    try {
+      await deleteBillboardImage();
+
+      io.emit('billboardImageUpdated', {
+        dataUrl: null
+      });
+
+      socket.emit('billboardImageResult', {
+        ok: true,
+        message: 'تصویر پیش‌فرض بیلبورد فعال شد.'
+      });
+
+    } catch (error) {
+      console.error('reset billboard failed:', error);
+
+      socket.emit('billboardImageResult', {
+        ok: false,
+        message: 'بازگردانی تصویر انجام نشد.'
+      });
+    }
+  });
+
+  // پینگ
   socket.on('pingCheck', callback => {
     if (typeof callback === 'function') {
       callback({ serverTime: Date.now() });
     }
   });
 
-  // PLAYER MOVEMENT
+  // حرکت بازیکنان
   socket.on('move', position => {
     const player = players.get(socket.id);
 
-    if (!player || !position) return;
+    if (!player || !isObject(position)) return;
 
     player.x = clamp(position.x, -280, 330);
     player.y = clamp(position.y, -10, 100);
-    player.z = clamp(position.z, -145, 180);
-
+    player.z = clamp(position.z, -145, 170);
     player.yaw = clamp(position.yaw, -1000, 1000);
+
     player.visible = position.visible !== false;
     player.moving = !!position.moving;
 
-    if ('currentJob' in position) {
+    if (
+      Object.prototype.hasOwnProperty.call(
+        position,
+        'currentJob'
+      )
+    ) {
       player.currentJob = cleanJob(position.currentJob);
     }
 
     socket.broadcast.emit('playerMoved', player);
   });
 
-  // CHAT
+  // چت
   socket.on('chat', message => {
     const player = players.get(socket.id);
 
@@ -1031,45 +1653,45 @@ io.on('connection', socket => {
     }
   });
 
-  // DISCONNECT
+  // خروج بازیکن
   socket.on('disconnect', () => {
-    if (players.delete(socket.id)) {
+    const player = players.get(socket.id);
+
+    if (player) {
+      players.delete(socket.id);
+
+      if (
+        accountSockets.get(player.accountId) === socket.id
+      ) {
+        accountSockets.delete(player.accountId);
+      }
+
       io.emit('playerLeft', socket.id);
       broadcastWalletPlayers();
     }
   });
 });
 
-function broadcastWalletPlayers() {
-  io.emit(
-    'walletPlayers',
-    Array.from(players.values())
-      .filter(player => player.accountId)
-      .map(player => ({
-        accountId: player.accountId,
-        name: player.name
-      }))
-  );
-}
-
+// شروع سرور
 (async () => {
-  await initializeStorage();
+  await initializeDatabase();
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `WOLF CITY wolf.city server started on port ${PORT}`
-    );
-
-    console.log(
-      `Storage mode: ${
-        databaseReady
-          ? 'Postgres + local JSON backup'
-          : 'local JSON fallback'
-      }`
+      `WOLF CITY ${SERVER_ID} started on port ${PORT}; ` +
+      `capacity=${CAPACITY}; persistentStorage=${!!pool}`
     );
   });
-
 })().catch(error => {
-  console.error('Startup failed:', error);
+  console.error('Server startup failed:', error);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', error => {
+  console.error('Unhandled promise rejection:', error);
+});
+
+process.on('uncaughtException', error => {
+  console.error('Uncaught exception:', error);
   process.exit(1);
 });
